@@ -43,6 +43,8 @@ HELP = (
     "/rsi oro sotto 25 1h\n"
     "/adx btc sopra 25\n"
     "/adx oro sopra 30 1h\n"
+    "/di btc + 25  (avviso se +DI arriva a 25)\n"
+    "/di btc - 25  (avviso se -DI arriva a 25)\n"
     "/lista  (mostra gli alert)\n"
     "/stato  (prezzo, ADX e RSI adesso)\n"
     "/cancella 2  (cancella l'alert numero 2)\n\n"
@@ -87,7 +89,7 @@ def parse_num(s):
 # ---------- dati di mercato ----------
 def get_json(url):
     req = urllib.request.Request(url, headers={"User-Agent": "alert-bot"})
-    with urllib.request.urlopen(req, timeout=20) as r:
+    with urllib.request.urlopen(req, timeout=10) as r:
         return json.load(r)
 
 
@@ -150,14 +152,25 @@ def get_candles(sym, tf):
 
 
 _cache = {}
+_failed = {}
 
 
 def data(sym, tf):
     if sym == "XAU" and gold_market_closed():
         raise MarketClosed()
-    if (sym, tf) not in _cache:
-        _cache[(sym, tf)] = get_candles(sym, tf)
-    return _cache[(sym, tf)]
+    k = (sym, tf)
+    if k in _failed:  # non riprova piu' volte la stessa fonte nello stesso controllo
+        raise _failed[k]
+    if k not in _cache:
+        t0 = time.time()
+        try:
+            _cache[k] = get_candles(sym, tf)
+        except Exception as e:
+            _failed[k] = e
+            print(f"dati {sym} {tf}: FALLITO dopo {time.time() - t0:.1f}s")
+            raise
+        print(f"dati {sym} {tf}: {len(_cache[k])} candele in {time.time() - t0:.1f}s")
+    return _cache[k]
 
 
 def rsi(values, period=14):
@@ -220,7 +233,7 @@ def adx(candles, period=14):
 
 # ---------- alert ----------
 def alert_tf(a, cfg):
-    if a["type"] in ("rsi", "adx"):
+    if a["type"] in ("rsi", "adx", "plusdi", "minusdi"):
         return a.get("timeframe", cfg.get("timeframe", "15m"))
     # prezzo: BTC a 1 minuto; oro sullo stesso timeframe degli altri (risparmia richieste)
     return "1m" if norm(a["symbol"]) == "BTC" else cfg.get("timeframe", "15m")
@@ -244,9 +257,10 @@ def current_value(a, cfg):
     price = closes[-1]
     if a["type"] == "rsi":
         return rsi(closes[:-1], int(cfg.get("rsi_period", 14))), price  # esclude candela aperta
-    if a["type"] == "adx":
+    if a["type"] in ("adx", "plusdi", "minusdi"):
         r = adx(c, int(cfg.get("adx_period", 14)))  # include la candela in corso: avviso subito
-        return (r[0] if r else None), price
+        idx = {"adx": 0, "plusdi": 1, "minusdi": 2}[a["type"]]
+        return (r[idx] if r else None), price
     return price, price
 
 
@@ -258,6 +272,9 @@ def is_hit(a, cur):
 def describe(a, cfg):
     name = "Oro" if norm(a["symbol"]) == "XAU" else "BTC"
     verso = "sopra" if a["condition"] == "above" else "sotto"
+    if a["type"] in ("plusdi", "minusdi"):
+        lab = "+DI" if a["type"] == "plusdi" else "-DI"
+        return f"{name} {lab}({int(cfg.get('adx_period', 14))}, {alert_tf(a, cfg)}) {verso} {fmt(a['value'])}"
     if a["type"] == "adx":
         return f"{name} ADX({int(cfg.get('adx_period', 14))}, {alert_tf(a, cfg)}) {verso} {fmt(a['value'])}"
     if a["type"] == "rsi":
@@ -294,6 +311,16 @@ def tg_api(method, **params):
 
 
 def add_alert(cmd, args, cfg, state):
+    atype = {"alert": "price"}.get(cmd, cmd)
+    if cmd == "di":  # /di btc + 25  oppure  /di btc - 25 [timeframe]
+        lato = args[1]
+        if lato in ("+", "plus", "piu", "più"):
+            atype = "plusdi"
+        elif lato in ("-", "minus", "meno"):
+            atype = "minusdi"
+        else:
+            raise ValueError("lato")
+        args = [args[0], "sopra"] + args[2:]
     sym = norm(args[0])
     if sym not in SUPPORTED:
         return f"Asset non supportato: {args[0]}. Usa btc o oro.", False
@@ -302,11 +329,11 @@ def add_alert(cmd, args, cfg, state):
         raise ValueError("direzione")
     val = parse_num(args[2])
     val = int(val) if val == int(val) else val
-    a = {"symbol": sym, "type": {"alert": "price"}.get(cmd, cmd),
+    a = {"symbol": sym, "type": atype,
          "condition": cond, "value": val}
-    if cmd in ("rsi", "adx"):
+    if cmd in ("rsi", "adx", "di"):
         if not 0 < val < 100:
-            return "RSI e ADX vanno da 0 a 100.", False
+            return "RSI, ADX e DI vanno da 0 a 100.", False
         if len(args) > 3:
             if args[3] not in KRAKEN_MIN:
                 return "Timeframe valido: 5m, 15m, 30m, 1h, 4h, 1d.", False
@@ -355,6 +382,7 @@ def status_text(cfg):
             if ax:
                 trend = "rialzista" if ax[1] > ax[2] else "ribassista"
                 righe.append(f"ADX({ap}) {ax[0]:.1f} ({trend}, candela in corso)")
+                righe.append(f"+DI {ax[1]:.1f} | -DI {ax[2]:.1f}")
             righe.extend(context_lines(d, n_ema, ap, with_adx=False))
         except MarketClosed:
             righe.append(f"\n{name}: mercato chiuso")
@@ -397,7 +425,7 @@ def run_command(text, cfg, state):
                 return "Numero non valido. Usa /lista.", False
             removed = cfg["alerts"].pop(n - 1)
             return f"🗑 Cancellato: {describe(removed, cfg)}", True
-        if cmd in ("alert", "rsi", "adx"):
+        if cmd in ("alert", "rsi", "adx", "di"):
             return add_alert(cmd, args, cfg, state)
     except (ValueError, IndexError, KeyError):
         pass
@@ -589,14 +617,21 @@ def check_alerts(cfg, state, failed=None):
 
         hit = is_hit(a, cur)
         keep = hit
-        if a["type"] == "adx" and was and not hit:
+        if a["type"] in ("adx", "plusdi", "minusdi") and was and not hit:
             v = float(a["value"])  # isteresi di 1 punto: niente avvisi ripetuti vicino alla soglia
             keep = cur > v - 1 if a["condition"] == "above" else cur < v + 1
         print(f"{key}: valore {cur:.2f} -> {'SCATTATO' if hit else 'ok'}")
         if hit and not was:
             name = "Oro (XAUUSD)" if norm(a["symbol"]) == "XAU" else "BTC"
             verso = "sopra" if a["condition"] == "above" else "sotto"
-            if a["type"] == "adx":
+            if a["type"] in ("plusdi", "minusdi"):
+                info = adx_info(a, cfg)
+                lab = "+DI" if a["type"] == "plusdi" else "-DI"
+                extra = (f"\nADX {info[0]:.1f} | +DI {info[1]:.1f} | -DI {info[2]:.1f}"
+                         if info else "")
+                msg = (f"🔔 {name} {lab}({int(cfg.get('adx_period', 14))}, {alert_tf(a, cfg)}) = "
+                       f"{cur:.1f}, {verso} {fmt(a['value'])} | prezzo {price:,.2f}{extra}")
+            elif a["type"] == "adx":
                 info = adx_info(a, cfg)
                 direz = ""
                 if info:
