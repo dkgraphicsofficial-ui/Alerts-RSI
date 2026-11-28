@@ -192,7 +192,7 @@ def rsi(values, period=14):
     return 100 - 100 / (1 + avg_g / avg_l)
 
 
-def adx(candles, period=14):
+def adx_wilder(candles, period=14):
     """ADX di Wilder. candles = [(high, low, close)] dal piu' vecchio.
     Ritorna (ADX, +DI, -DI) oppure None se i dati non bastano."""
     n = len(candles)
@@ -231,6 +231,41 @@ def adx(candles, period=14):
     return a, pdi, mdi
 
 
+def adx_mt5(candles, period=14):
+    """ADX 'standard' di MetaTrader 5: +DI, -DI e ADX con media esponenziale
+    di fattore 2/(N+1), partendo da zero (non lo smussamento di Wilder)."""
+    k = 2 / (period + 1)
+    pdi = mdi = a = 0.0
+    for i in range(1, len(candles)):
+        h, l = candles[i][0], candles[i][1]
+        ph, pl, pc = candles[i - 1][0], candles[i - 1][1], candles[i - 1][2]
+        up, down = max(h - ph, 0.0), max(pl - l, 0.0)
+        if up > down:
+            down = 0.0
+        elif up < down:
+            up = 0.0
+        else:
+            up = down = 0.0
+        tr = max(h - l, abs(h - pc), abs(l - pc))
+        rp, rm = (100 * up / tr, 100 * down / tr) if tr else (0.0, 0.0)
+        pdi = rp * k + pdi * (1 - k)
+        mdi = rm * k + mdi * (1 - k)
+        tot = pdi + mdi
+        dx = 100 * abs(pdi - mdi) / tot if tot else 0.0
+        a = dx * k + a * (1 - k)
+    return a, pdi, mdi
+
+
+def adx(candles, period=14, method="mt5"):
+    """method: 'mt5' (indicatore ADX di MetaTrader 5) oppure 'wilder' (formula classica,
+    uguale all'indicatore 'ADX Wilder' di MT5 e a TradingView)."""
+    if method == "wilder":
+        return adx_wilder(candles, period)
+    if len(candles) < 3 * period:
+        return None
+    return adx_mt5(candles, period)
+
+
 # ---------- alert ----------
 def alert_tf(a, cfg):
     if a["type"] in ("rsi", "adx", "plusdi", "minusdi"):
@@ -245,9 +280,10 @@ def alert_key(a, cfg):
 
 
 def adx_info(a, cfg):
-    """(ADX, +DI, -DI) sulla candela in corso, o None se i dati non bastano."""
-    c = data(norm(a["symbol"]), alert_tf(a, cfg))
-    return adx(c, int(cfg.get("adx_period", 14)))
+    """(ADX, +DI, -DI) sull'ultima candela chiusa, o None se i dati non bastano."""
+    tf = alert_tf(a, cfg)
+    c = closed_candles(data(norm(a["symbol"]), tf), tf)
+    return adx(c, int(cfg.get("adx_period", 14)), cfg.get("adx_method", "mt5"))
 
 
 def current_value(a, cfg):
@@ -258,7 +294,8 @@ def current_value(a, cfg):
     if a["type"] == "rsi":
         return rsi(closes[:-1], int(cfg.get("rsi_period", 14))), price  # esclude candela aperta
     if a["type"] in ("adx", "plusdi", "minusdi"):
-        r = adx(c, int(cfg.get("adx_period", 14)))  # include la candela in corso: avviso subito
+        tf = alert_tf(a, cfg)  # solo candele chiuse
+        r = adx(closed_candles(c, tf), int(cfg.get("adx_period", 14)), cfg.get("adx_method", "mt5"))
         idx = {"adx": 0, "plusdi": 1, "minusdi": 2}[a["type"]]
         return (r[idx] if r else None), price
     return price, price
@@ -378,10 +415,10 @@ def status_text(cfg):
                 continue
             righe.append(f"\n{name}: prezzo {live:,.2f}")
             righe.append(f"RSI({period}) {d['rsi']:.1f}")
-            ax = adx(cand, ap)
+            ax = adx(closed_candles(cand, tf), ap, cfg.get("adx_method", "mt5"))
             if ax:
                 trend = "rialzista" if ax[1] > ax[2] else "ribassista"
-                righe.append(f"ADX({ap}) {ax[0]:.1f} ({trend}, candela in corso)")
+                righe.append(f"ADX({ap}) {ax[0]:.1f} ({trend}, ultima candela chiusa)")
                 righe.append(f"+DI {ax[1]:.1f} | -DI {ax[2]:.1f}")
             righe.extend(context_lines(d, n_ema, ap, with_adx=False))
         except MarketClosed:
@@ -506,7 +543,7 @@ def analyze(sym, tf, cfg, sc):
     period = int(cfg.get("rsi_period", 14))
     fast, slow, sig = sc.get("macd", [12, 26, 9])
     macd, sg, hist = macd_calc(closes, int(fast), int(slow), int(sig))
-    ax = adx(c, int(cfg.get("adx_period", 14)))
+    ax = adx(c, int(cfg.get("adx_period", 14)), cfg.get("adx_method", "mt5"))
     return {
         "adx": ax[0] if ax else None, "pdi": ax[1] if ax else None, "mdi": ax[2] if ax else None,
         "t": int(c[-1][3]), "price": closes[-1],
