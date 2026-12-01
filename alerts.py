@@ -4,7 +4,9 @@
 BTC: Binance (data-api.binance.vision), con ripiego su Kraken.
 Oro: XAU/USD reale (spot) da Twelve Data, chiave nel secret TWELVEDATA_KEY.
 Il mercato dell'oro e' chiuso nel weekend: in quel periodo non viene controllato.
-Strategia: RSI a chiusura candela (long <=35, short >=65) + trend EMA e forza MACD.
+Strategia (candele M15 chiuse): trend LONG se chiude sopra l'EMA200, SHORT se sotto, finche'
+l'ADX resta sopra 25. Messaggio completo all'inizio, riga breve a ogni candela, avviso a fine
+trend. RSI e MACD sono solo informativi.
 Comandi Telegram: /alert, /rsi, /adx, /lista, /stato, /cancella, /aiuto.
 """
 import calendar
@@ -34,8 +36,9 @@ DIRS = {"sopra": "above", "su": "above", "above": "above",
         "sotto": "below", "giu": "below", "giù": "below", "below": "below"}
 
 HELP = (
-    "Strategia attiva: segnale quando la candela chiude con RSI <= 35 (long) o >= 65 (short), "
-    "con trend EMA200 e forza MACD. Le soglie sono in alerts.json.\n\n"
+    "Strategia attiva: LONG se la candela chiude sopra EMA200, SHORT se sotto, finché l'ADX "
+    "resta sopra 25. Messaggio completo all'inizio, riga breve a ogni candela chiusa, avviso a fine trend; "
+    "RSI e MACD sono solo informativi. Le soglie sono in alerts.json.\n\n"
     "Comandi:\n"
     "/alert btc sopra 95000\n"
     "/alert oro sotto 4000\n"
@@ -421,6 +424,9 @@ def status_text(cfg):
                 righe.append(f"ADX({ap}) {ax[0]:.1f} ({trend}, ultima candela chiusa)")
                 righe.append(f"+DI {ax[1]:.1f} | -DI {ax[2]:.1f}")
             righe.extend(context_lines(d, n_ema, ap, with_adx=False))
+            lato = signal_side(d, sc)
+            righe.append("Condizioni strategia: " + ({"long": "LONG soddisfatte", "short": "SHORT soddisfatte"}
+                                                    .get(lato, "non soddisfatte")))
         except MarketClosed:
             righe.append(f"\n{name}: mercato chiuso")
         except Exception as e:
@@ -533,9 +539,8 @@ def closed_candles(c, tf):
     return c
 
 
-def analyze(sym, tf, cfg, sc):
-    """RSI, EMA e MACD sull'ultima candela CHIUSA. None se lo storico non basta."""
-    c = closed_candles(data(sym, tf), tf)
+def metrics(c, cfg, sc):
+    """RSI, EMA, MACD e ADX sull'ultima candela della serie c (tutte chiuse)."""
     closes = [x[2] for x in c]
     n_ema = int(sc.get("ema", 200))
     if len(closes) < n_ema + 20:
@@ -551,6 +556,26 @@ def analyze(sym, tf, cfg, sc):
         "ema": ema_series(closes, n_ema)[-1],
         "macd": macd[-1], "signal": sg[-1], "hist": hist[-1], "hist_prev": hist[-2],
     }
+
+
+def analyze(sym, tf, cfg, sc):
+    """Indicatori sull'ultima candela CHIUSA. None se lo storico non basta."""
+    c = closed_candles(data(sym, tf), tf)
+    return metrics(c, cfg, sc)
+
+
+def signal_side(d, sc, margin=0.0):
+    """'long' se la candela chiude sopra l'EMA con ADX sopra la soglia, 'short' se sotto.
+    RSI e MACD non sono condizioni. margin abbassa la soglia ADX (usato per l'isteresi)."""
+    if d is None or d["adx"] is None:
+        return None
+    if d["adx"] <= float(sc.get("adx_min", 25)) - margin:
+        return None
+    if d["price"] > d["ema"]:
+        return "long"
+    if d["price"] < d["ema"]:
+        return "short"
+    return None
 
 
 def context_lines(d, n_ema, adx_p=14, with_adx=True):
@@ -570,8 +595,18 @@ def context_lines(d, n_ema, adx_p=14, with_adx=True):
     return righe
 
 
+def invia(msg):
+    try:
+        telegram(msg)
+        return True
+    except Exception as e:
+        print(f"invio fallito, riprovo al prossimo giro: {e}")
+        return False
+
+
 def check_strategy(cfg, state):
-    """Alert a chiusura candela: RSI <= soglia long, RSI >= soglia short.
+    """Trend a chiusura candela: LONG sopra l'EMA, SHORT sotto, finche' l'ADX resta sopra la soglia.
+    Messaggio completo all'inizio, riga breve a ogni candela chiusa, messaggio di fine trend.
     Ritorna gli asset con errore sui dati."""
     sc = cfg.get("strategy") or {}
     failed = set()
@@ -582,53 +617,70 @@ def check_strategy(cfg, state):
     n_ema = int(sc.get("ema", 200))
     period = int(cfg.get("rsi_period", 14))
     adx_p = int(cfg.get("adx_period", 14))
+    adx_min = float(sc.get("adx_min", 25))
+    isteresi = float(sc.get("adx_isteresi", 0))
+    aggiorna = sc.get("aggiornamenti_ogni_candela", True)
+    nome_lato = {"long": "LONG", "short": "SHORT"}
+    pallino = {"long": "🟢", "short": "🔴"}
+
     for sym in sc.get("symbols", ["BTC", "XAU"]):
         sym = norm(sym)
         name = "Oro (XAUUSD)" if sym == "XAU" else "BTC"
         try:
             d = analyze(sym, tf, cfg, sc)
         except MarketClosed:
-            continue
+            continue  # mercato chiuso: il trend in corso resta memorizzato
         except Exception as e:
             print(f"strategia {sym}: {e}")
             failed.add(sym)
             continue
-        if d is None or d["rsi"] is None:
+        if d is None or d["rsi"] is None or d["adx"] is None:
             print(f"strategia {sym}: storico insufficiente")
             failed.add(sym)
             continue
-        print(f"strategia {sym} {tf}: RSI {d['rsi']:.1f}, prezzo {d['price']:.2f}, EMA{n_ema} {d['ema']:.2f}")
+        print(f"strategia {sym} {tf}: prezzo {d['price']:.2f}, EMA{n_ema} {d['ema']:.2f}, "
+              f"ADX {d['adx']:.1f}, RSI {d['rsi']:.1f}")
 
-        if d["rsi"] <= lo:
-            side = "long"
-        elif d["rsi"] >= hi:
-            side = "short"
-        else:
+        key = f"_trend|{sym}"
+        cur = state.get(key)
+        pct = (d["price"] - d["ema"]) / d["ema"] * 100
+
+        if cur:
+            lato = cur["side"]
+            if signal_side(d, sc, isteresi) == lato:  # trend ancora in corso
+                if d["t"] != cur["t"]:
+                    if not aggiorna:
+                        cur["t"] = d["t"]
+                    elif invia(f"{pallino[lato]} {nome_lato[lato]} {name} ancora attivo ({tf}) | "
+                               f"prezzo {d['price']:,.2f} | ADX {d['adx']:.1f} | EMA{n_ema} {pct:+.2f}%"):
+                        cur["t"] = d["t"]
+                continue
+            motivi = []  # trend finito (o invertito)
+            if d["adx"] <= adx_min - isteresi:
+                motivi.append(f"ADX {d['adx']:.1f} sceso sotto {fmt(adx_min)}")
+            if (lato == "long" and d["price"] <= d["ema"]) or (lato == "short" and d["price"] >= d["ema"]):
+                motivi.append(f"candela chiusa {'sotto' if lato == 'long' else 'sopra'} EMA{n_ema}")
+            msg = (f"⚪ Trend {nome_lato[lato]} {name} terminato ({tf})\n"
+                   f"Motivo: {' e '.join(motivi) or 'condizioni non piu valide'}\n"
+                   f"Prezzo {d['price']:,.2f} | EMA{n_ema} {d['ema']:,.2f} | ADX {d['adx']:.1f}")
+            if not invia(msg):
+                continue
+            state.pop(key, None)
+
+        side = signal_side(d, sc)  # un nuovo trend inizia?
+        if side is None:
             continue
-        prev = d["rsi_prev"]
-        if sc.get("solo_prima_candela") and prev is not None and \
-                ((side == "long" and prev <= lo) or (side == "short" and prev >= hi)):
-            continue  # la candela precedente aveva gia' dato il segnale
-        key = f"_sig|{sym}|{side}"
-        if state.get(key) == d["t"]:
-            continue  # segnale gia' inviato per questa candela
-
-        if side == "long":
-            testa = f"🟢 LONG {name} ({tf})"
-            cond = f"RSI({period}) = {d['rsi']:.1f}, uguale o sotto {fmt(lo)}"
-        else:
-            testa = f"🔴 SHORT {name} ({tf})"
-            cond = f"RSI({period}) = {d['rsi']:.1f}, uguale o sopra {fmt(hi)}"
-        in_linea = (d["price"] > d["ema"]) == (side == "long")
-        coda = (f"✅ In linea col trend EMA{n_ema}" if in_linea
-                else f"⚠️ Contro il trend EMA{n_ema}")
-        msg = "\n".join([testa, cond + " alla chiusura della candela",
-                         f"Prezzo {d['price']:,.2f}"] + context_lines(d, n_ema, adx_p) + [coda])
-        try:
-            telegram(msg)
-            state[key] = d["t"]
-        except Exception as e:
-            print(f"invio fallito, riprovo al prossimo giro: {e}")
+        lungo = side == "long"
+        cond = (f"Candela chiusa {'sopra' if lungo else 'sotto'} EMA{n_ema} "
+                f"con ADX sopra {fmt(adx_min)}")
+        ctx = context_lines(d, n_ema, adx_p)  # [EMA, MACD, ADX]
+        zona = ("sotto %s" % fmt(lo) if d["rsi"] <= lo
+                else "sopra %s" % fmt(hi) if d["rsi"] >= hi else "neutro")
+        msg = "\n".join([f"{pallino[side]} {nome_lato[side]} {name} ({tf}) - inizio trend", cond,
+                         f"Prezzo {d['price']:,.2f}", ctx[0]] + ctx[2:]
+                        + ["Info:", f"RSI({period}) {d['rsi']:.1f} ({zona})", ctx[1]])
+        if invia(msg):
+            state[key] = {"side": side, "t": d["t"]}
     return failed
 
 
