@@ -401,6 +401,24 @@ def add_alert(cmd, args, cfg, state):
     return text, True
 
 
+def ora_it(t, breve=False):
+    """Orario di apertura di una candela, in ora italiana (ripiego: UTC)."""
+    try:
+        from zoneinfo import ZoneInfo
+        dt = datetime.datetime.fromtimestamp(t, ZoneInfo("Europe/Rome"))
+        return dt.strftime("%H:%M" if breve else "%d/%m %H:%M") + ("" if breve else " ora italiana")
+    except Exception:
+        dt = datetime.datetime.fromtimestamp(t, datetime.timezone.utc)
+        return dt.strftime("%H:%M" if breve else "%d/%m %H:%M") + ("" if breve else " UTC")
+
+
+def ultima_chiusa_t(a, cfg):
+    """Orario di apertura dell'ultima candela chiusa usata da un alert ADX/DI."""
+    tf = alert_tf(a, cfg)
+    c = closed_candles(data(norm(a["symbol"]), tf), tf)
+    return c[-1][3] if c else None
+
+
 def status_text(cfg):
     sc = cfg.get("strategy") or {}
     tf = sc.get("timeframe", cfg.get("timeframe", "15m"))
@@ -418,11 +436,14 @@ def status_text(cfg):
                 continue
             righe.append(f"\n{name}: prezzo {live:,.2f}")
             righe.append(f"RSI({period}) {d['rsi']:.1f}")
-            ax = adx(closed_candles(cand, tf), ap, cfg.get("adx_method", "mt5"))
-            if ax:
-                trend = "rialzista" if ax[1] > ax[2] else "ribassista"
-                righe.append(f"ADX({ap}) {ax[0]:.1f} ({trend}, ultima candela chiusa)")
-                righe.append(f"+DI {ax[1]:.1f} | -DI {ax[2]:.1f}")
+            cc = closed_candles(cand, tf)
+            righe.append(f"Candela chiusa aperta alle {ora_it(cc[-1][3])}, chiusura {cc[-1][2]:,.2f}")
+            usata = cfg.get("adx_method", "mt5")
+            for etichetta, metodo in (("formula Wilder (TradingView)", "wilder"), ("formula MT5 standard", "mt5")):
+                ax = adx(cc, ap, metodo)
+                if ax:
+                    righe.append(f"ADX({ap}) {etichetta}: {ax[0]:.1f} | +DI {ax[1]:.1f} | -DI {ax[2]:.1f}"
+                                 + (" <- usata dagli avvisi" if metodo == usata else ""))
             righe.extend(context_lines(d, n_ema, ap, with_adx=False))
             lato = signal_side(d, sc)
             righe.append("Condizioni strategia: " + ({"long": "LONG soddisfatte", "short": "SHORT soddisfatte"}
@@ -652,7 +673,8 @@ def check_strategy(cfg, state):
                     if not aggiorna:
                         cur["t"] = d["t"]
                     elif invia(f"{pallino[lato]} {nome_lato[lato]} {name} ancora attivo ({tf}) | "
-                               f"prezzo {d['price']:,.2f} | ADX {d['adx']:.1f} | EMA{n_ema} {pct:+.2f}%"):
+                               f"prezzo {d['price']:,.2f} | ADX {d['adx']:.1f} | EMA{n_ema} {pct:+.2f}% | "
+                               f"candela {ora_it(d['t'], True)}"):
                         cur["t"] = d["t"]
                 continue
             motivi = []  # trend finito (o invertito)
@@ -662,7 +684,8 @@ def check_strategy(cfg, state):
                 motivi.append(f"candela chiusa {'sotto' if lato == 'long' else 'sopra'} EMA{n_ema}")
             msg = (f"⚪ Trend {nome_lato[lato]} {name} terminato ({tf})\n"
                    f"Motivo: {' e '.join(motivi) or 'condizioni non piu valide'}\n"
-                   f"Prezzo {d['price']:,.2f} | EMA{n_ema} {d['ema']:,.2f} | ADX {d['adx']:.1f}")
+                   f"Prezzo {d['price']:,.2f} | EMA{n_ema} {d['ema']:,.2f} | ADX {d['adx']:.1f}\n"
+                   f"Candela chiusa aperta alle {ora_it(d['t'])}")
             if not invia(msg):
                 continue
             state.pop(key, None)
@@ -677,6 +700,7 @@ def check_strategy(cfg, state):
         zona = ("sotto %s" % fmt(lo) if d["rsi"] <= lo
                 else "sopra %s" % fmt(hi) if d["rsi"] >= hi else "neutro")
         msg = "\n".join([f"{pallino[side]} {nome_lato[side]} {name} ({tf}) - inizio trend", cond,
+                         f"Candela chiusa aperta alle {ora_it(d['t'])}",
                          f"Prezzo {d['price']:,.2f}", ctx[0]] + ctx[2:]
                         + ["Info:", f"RSI({period}) {d['rsi']:.1f} ({zona})", ctx[1]])
         if invia(msg):
@@ -713,20 +737,22 @@ def check_alerts(cfg, state, failed=None):
         if hit and not was:
             name = "Oro (XAUUSD)" if norm(a["symbol"]) == "XAU" else "BTC"
             verso = "sopra" if a["condition"] == "above" else "sotto"
+            tc = ultima_chiusa_t(a, cfg) if a["type"] in ("adx", "plusdi", "minusdi") else None
+            cand_txt = f"\nCandela chiusa aperta alle {ora_it(tc)}" if tc else ""
             if a["type"] in ("plusdi", "minusdi"):
                 info = adx_info(a, cfg)
                 lab = "+DI" if a["type"] == "plusdi" else "-DI"
                 extra = (f"\nADX {info[0]:.1f} | +DI {info[1]:.1f} | -DI {info[2]:.1f}"
                          if info else "")
                 msg = (f"🔔 {name} {lab}({int(cfg.get('adx_period', 14))}, {alert_tf(a, cfg)}) = "
-                       f"{cur:.1f}, {verso} {fmt(a['value'])} | prezzo {price:,.2f}{extra}")
+                       f"{cur:.1f}, {verso} {fmt(a['value'])} | prezzo {price:,.2f}{extra}{cand_txt}")
             elif a["type"] == "adx":
                 info = adx_info(a, cfg)
                 direz = ""
                 if info:
                     direz = " | trend " + ("rialzista" if info[1] > info[2] else "ribassista")
                 msg = (f"🔔 {name} ADX({int(cfg.get('adx_period', 14))}, {alert_tf(a, cfg)}) = "
-                       f"{cur:.1f}, {verso} {fmt(a['value'])} | prezzo {price:,.2f}{direz}")
+                       f"{cur:.1f}, {verso} {fmt(a['value'])} | prezzo {price:,.2f}{direz}{cand_txt}")
             elif a["type"] == "rsi":
                 msg = (f"🔔 {name} RSI({int(cfg.get('rsi_period', 14))}, {alert_tf(a, cfg)}) = "
                        f"{cur:.1f}, {verso} {fmt(a['value'])} | prezzo {price:,.2f}")
