@@ -4,7 +4,7 @@
 BTC: Binance (data-api.binance.vision), con ripiego su Kraken.
 Oro: XAU/USD reale (spot) da Twelve Data, chiave nel secret TWELVEDATA_KEY.
 Il mercato dell'oro e' chiuso nel weekend: in quel periodo non viene controllato.
-Strategia: RSI a chiusura candela (long <=35, short >=65) + trend EMA e forza MACD.
+Strategia: LONG sopra EMA200 con ADX > 25, SHORT sotto EMA200 con ADX > 25 (RSI informativo).
 Comandi Telegram: /alert, /rsi, /adx, /lista, /stato, /cancella, /aiuto.
 """
 import calendar
@@ -34,8 +34,8 @@ DIRS = {"sopra": "above", "su": "above", "above": "above",
         "sotto": "below", "giu": "below", "giù": "below", "below": "below"}
 
 HELP = (
-    "Strategia attiva: segnale quando la candela chiude con RSI <= 35 (long) o >= 65 (short), "
-    "con trend EMA200 e forza MACD. Le soglie sono in alerts.json.\n\n"
+    "Strategia attiva: LONG a chiusura candela sopra EMA200 con ADX > 25, "
+    "SHORT sotto EMA200 con ADX > 25 (RSI mostrato solo a titolo informativo).\n\n"
     "Comandi:\n"
     "/alert btc sopra 95000\n"
     "/alert oro sotto 4000\n"
@@ -553,7 +553,7 @@ def analyze(sym, tf, cfg, sc):
     }
 
 
-def context_lines(d, n_ema, adx_p=14, with_adx=True):
+def context_lines(d, n_ema, adx_p=14, with_adx=True, rsi_p=14):
     pct = (d["price"] - d["ema"]) / d["ema"] * 100
     trend = "rialzista" if d["price"] > d["ema"] else "ribassista"
     verso = "rialzista" if d["hist"] > 0 else "ribassista"
@@ -567,18 +567,21 @@ def context_lines(d, n_ema, adx_p=14, with_adx=True):
         zona = "sopra 30" if d["adx"] >= 30 else "sopra 25" if d["adx"] >= 25 else "sotto 25"
         dirz = "rialzista" if d["pdi"] > d["mdi"] else "ribassista"
         righe.append(f"ADX({adx_p}) {d['adx']:.1f} ({zona}, direzione {dirz})")
+    if d.get("rsi") is not None:
+        righe.append(f"RSI({rsi_p}): {d['rsi']:.1f} (solo informativo)")
     return righe
 
 
 def check_strategy(cfg, state):
-    """Alert a chiusura candela: RSI <= soglia long, RSI >= soglia short.
+    """Alert a chiusura candela: LONG sopra EMA200 con ADX > soglia,
+    SHORT sotto EMA200 con ADX > soglia. RSI solo informativo.
     Ritorna gli asset con errore sui dati."""
     sc = cfg.get("strategy") or {}
     failed = set()
     if not sc or not sc.get("enabled", True):
         return failed
     tf = sc.get("timeframe", "15m")
-    lo, hi = float(sc.get("rsi_long", 35)), float(sc.get("rsi_short", 65))
+    adx_min = float(sc.get("adx_min", 25))
     n_ema = int(sc.get("ema", 200))
     period = int(cfg.get("rsi_period", 14))
     adx_p = int(cfg.get("adx_period", 14))
@@ -593,37 +596,35 @@ def check_strategy(cfg, state):
             print(f"strategia {sym}: {e}")
             failed.add(sym)
             continue
-        if d is None or d["rsi"] is None:
+        if d is None or d["adx"] is None:
             print(f"strategia {sym}: storico insufficiente")
             failed.add(sym)
             continue
-        print(f"strategia {sym} {tf}: RSI {d['rsi']:.1f}, prezzo {d['price']:.2f}, EMA{n_ema} {d['ema']:.2f}")
+        rsi_txt = f"{d['rsi']:.1f}" if d["rsi"] is not None else "n/d"
+        print(f"strategia {sym} {tf}: ADX {d['adx']:.1f}, RSI {rsi_txt}, "
+              f"prezzo {d['price']:.2f}, EMA{n_ema} {d['ema']:.2f}")
 
-        if d["rsi"] <= lo:
+        if d["adx"] <= adx_min:
+            continue
+        if d["price"] > d["ema"]:
             side = "long"
-        elif d["rsi"] >= hi:
+        elif d["price"] < d["ema"]:
             side = "short"
         else:
             continue
-        prev = d["rsi_prev"]
-        if sc.get("solo_prima_candela") and prev is not None and \
-                ((side == "long" and prev <= lo) or (side == "short" and prev >= hi)):
-            continue  # la candela precedente aveva gia' dato il segnale
+
         key = f"_sig|{sym}|{side}"
         if state.get(key) == d["t"]:
             continue  # segnale gia' inviato per questa candela
 
         if side == "long":
             testa = f"🟢 LONG {name} ({tf})"
-            cond = f"RSI({period}) = {d['rsi']:.1f}, uguale o sotto {fmt(lo)}"
+            cond = f"Prezzo sopra EMA{n_ema} e ADX({adx_p}) = {d['adx']:.1f} (> {fmt(adx_min)})"
         else:
             testa = f"🔴 SHORT {name} ({tf})"
-            cond = f"RSI({period}) = {d['rsi']:.1f}, uguale o sopra {fmt(hi)}"
-        in_linea = (d["price"] > d["ema"]) == (side == "long")
-        coda = (f"✅ In linea col trend EMA{n_ema}" if in_linea
-                else f"⚠️ Contro il trend EMA{n_ema}")
+            cond = f"Prezzo sotto EMA{n_ema} e ADX({adx_p}) = {d['adx']:.1f} (> {fmt(adx_min)})"
         msg = "\n".join([testa, cond + " alla chiusura della candela",
-                         f"Prezzo {d['price']:,.2f}"] + context_lines(d, n_ema, adx_p) + [coda])
+                         f"Prezzo {d['price']:,.2f}"] + context_lines(d, n_ema, adx_p, rsi_p=period))
         try:
             telegram(msg)
             state[key] = d["t"]
